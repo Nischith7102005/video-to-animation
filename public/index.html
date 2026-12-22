@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Video to Animation</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="css/style.css">
+  <script type="importmap">{"imports":{"three":"./vendor/three/core/three.module.js"}}</script>
+</head>
+<body>
+  <header>
+    <h1>Video <span>→</span> Animation</h1>
+    <p>Animate a 3D character from a video of an actor. Nothing leaves this computer.</p>
+    <div id="hardware" class="badge">Checking hardware…</div>
+  </header>
+
+  <main>
+    <aside>
+      <section class="card">
+        <h2><b>1</b> 3D model</h2>
+        <label class="drop" id="model-drop">
+          <input type="file" id="model-input" multiple accept=".glb,.gltf,.vrm,.fbx,.obj,.stl,.zip,.bin,.mtl,.png,.jpg,.jpeg,.webp,.tga,.bmp,.ktx2">
+          <strong>Choose or drop a model</strong>
+          <small>.glb .vrm .fbx .gltf .obj .stl or .zip (include its textures)</small>
+        </label>
+        <button id="mannequin" class="link">Use the built-in mannequin</button>
+        <div id="model-info" class="info"></div>
+        <div id="autorig" class="notice" hidden>
+          <span>This model had no skeleton, so one was generated (works best on humanoids in a T or A pose). If it looks wrong, turn the model:</span>
+          <div class="row"><button data-turn="x">Turn X</button><button data-turn="y">Turn Y</button><button data-turn="z">Turn Z</button></div>
+        </div>
+        <details id="mapping">
+          <summary>Bone mapping</summary>
+          <div id="mapping-list"></div>
+        </details>
+      </section>
+
+      <section class="card">
+        <h2><b>2</b> Video of the actor</h2>
+        <label class="drop" id="video-drop">
+          <input type="file" id="video-input" accept="video/*,.mkv,.mov">
+          <strong>Choose or drop a video</strong>
+          <small>MP4, WebM or MOV. One person, whole body in view works best.</small>
+        </label>
+        <div id="video-info" class="info"></div>
+        <div id="trim" class="row" hidden>
+          <button id="set-start" title="Begin at the current frame">Start here</button>
+          <button id="set-end" title="Stop at the current frame">End here</button>
+          <button id="reset-trim" class="link">Whole video</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2><b>3</b> Animate</h2>
+        <label class="field">Quality <select id="quality"></select></label>
+        <div class="row">
+          <label><input type="checkbox" id="use-hands"> Fingers</label>
+          <label><input type="checkbox" id="use-face"> Face</label>
+        </div>
+        <button id="animate" class="primary" disabled>Animate</button>
+        <div id="progress" class="row" hidden>
+          <progress id="progress-bar" max="1" value="0"></progress>
+          <button id="cancel">Cancel</button>
+        </div>
+        <p id="status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section class="card">
+        <h2><b>4</b> Adjust <small>applies instantly</small></h2>
+        <label class="field">Smoothing <input type="range" id="smoothing" min="0" max="1" step="0.05" value="0.35"></label>
+        <label class="field">Turn <input type="range" id="yaw" min="-180" max="180" step="5" value="0"><output id="yaw-value">0°</output></label>
+        <label><input type="checkbox" id="mirror"> Mirror (swap left and right)</label>
+        <label><input type="checkbox" id="root-motion" checked> Move across the floor</label>
+        <label><input type="checkbox" id="ground-feet" checked> Keep feet on the ground</label>
+        <label><input type="checkbox" id="foot-lock" checked> Stop feet from sliding</label>
+        <label><input type="checkbox" id="auto-level" checked> Correct camera tilt</label>
+      </section>
+
+      <section class="card">
+        <h2><b>5</b> Download</h2>
+        <button id="save-glb" class="primary" disabled>Animated model (.glb)</button>
+        <button id="save-bvh" disabled>Motion capture (.bvh)</button>
+        <button id="save-video" disabled>Preview video</button>
+        <label><input type="checkbox" id="side-by-side" checked> Put the original next to the character</label>
+      </section>
+    </aside>
+
+    <div class="stage">
+      <div class="panes">
+        <div class="pane" id="source-pane">
+          <video id="video" playsinline preload="auto"></video>
+          <canvas id="overlay" title="Click the actor to follow"></canvas>
+          <p class="empty" id="video-empty">Your video appears here.<br>Several people in it? Click the one to follow.</p>
+        </div>
+        <div class="pane" id="view"></div>
+      </div>
+      <div class="timeline">
+        <button id="play" title="Play / pause (space)" disabled>▶</button>
+        <input type="range" id="scrub" min="0" max="1" step="0.0001" value="0" disabled aria-label="Position">
+        <span id="time">0.0 / 0.0 s</span>
+        <select id="speed" aria-label="Speed">
+          <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+        </select>
+        <label><input type="checkbox" id="follow" checked> Follow</label>
+        <label><input type="checkbox" id="bones"> Skeleton</label>
+        <button id="reset-view" class="link">Reset view</button>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

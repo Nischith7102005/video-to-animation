@@ -1,0 +1,15 @@
+{
+  "name": "video-to-animation",
+  "version": "1.0.0",
+  "description": "Offline, local motion capture: animate any 3D character from a video of an actor.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server/server.mjs",
+    "test": "node --test",
+    "verify-vendor": "node scripts/vendor.mjs --verify"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

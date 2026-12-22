@@ -1,0 +1,8 @@
+# Keep scripts runnable on every OS and never rewrite vendored binaries.
+*.sh text eol=lf
+*.command text eol=lf
+*.bat text eol=crlf
+*.html text eol=lf
+public/vendor/** -text
+*.task binary
+*.wasm binary
