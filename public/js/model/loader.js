@@ -16,6 +16,15 @@ import { vrmHumanoid } from '../rig/mapping.js';
 
 const TYPES = ['vrm', 'glb', 'gltf', 'fbx', 'obj', 'stl'];
 const WHITE_PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==';
+const DEFAULT_PARSE_TIMEOUT_MS = 30000;
+
+function withTimeout(promise, ms, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 const extension = (name) => name.slice(name.lastIndexOf('.') + 1).toLowerCase();
 const baseName = (path) => path.split(/[\\/]/).pop().split('?')[0].toLowerCase();
@@ -135,7 +144,7 @@ function cleanUp(root) {
  * @param files File objects picked or dropped by the user
  * @returns {root, name, format, vrm, warnings}
  */
-export async function loadModelFiles(files, { renderer } = {}) {
+export async function loadModelFiles(files, { renderer, timeoutMs = DEFAULT_PARSE_TIMEOUT_MS } = {}) {
   const entries = await expand(files);
   const main = TYPES.flatMap((type) => entries.filter((e) => extension(e.name) === type))[0];
   if (!main) {
@@ -153,12 +162,20 @@ export async function loadModelFiles(files, { renderer } = {}) {
     const data = format === 'gltf' ? new TextDecoder().decode(buffer) : buffer;
     let gltf;
     try {
-      gltf = await loader.parseAsync(data, '');
+      gltf = await withTimeout(
+        loader.parseAsync(data, ''),
+        timeoutMs,
+        `Timed out while decoding ${main.name} (a mesh or texture decoder may have crashed or hung).`,
+      );
     } catch (error) {
       throw new Error(`Could not read ${main.name}: ${error.message ?? error}. A .gltf needs its .bin and texture files dropped with it.`);
     }
     root = gltf.scene;
-    vrm = await vrmInfo(gltf);
+    vrm = await withTimeout(
+      vrmInfo(gltf),
+      timeoutMs,
+      `Timed out while reading VRM metadata from ${main.name}.`,
+    );
   } else if (format === 'fbx') {
     root = new FBXLoader(manager).parse(buffer, '');
   } else if (format === 'obj') {
