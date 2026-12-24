@@ -13,9 +13,13 @@
     <h1>Video <span>→</span> Animation</h1>
     <p>Animate a 3D character from a video of an actor. Nothing leaves this computer.</p>
     <div id="hardware" class="badge">Checking hardware…</div>
+    <div class="modes" id="modes" role="tablist" aria-label="Processing mode">
+      <button type="button" data-mode="batch" class="active" aria-selected="true">From video</button>
+      <button type="button" data-mode="live" aria-selected="false">Live camera</button>
+    </div>
   </header>
 
-  <main>
+  <main id="main">
     <aside>
       <section class="card">
         <h2><b>1</b> 3D model</h2>
@@ -36,7 +40,7 @@
         </details>
       </section>
 
-      <section class="card">
+      <section class="card" id="video-card">
         <h2><b>2</b> Video of the actor</h2>
         <label class="drop" id="video-drop">
           <input type="file" id="video-input" accept="video/*,.mkv,.mov">
@@ -51,7 +55,21 @@
         </div>
       </section>
 
-      <section class="card">
+      <section class="card" id="live-card" hidden>
+        <h2><b>L</b> Live camera</h2>
+        <p class="info" id="live-hint">Turn on your webcam and the 3D character copies your moves in real time, in the other window. Stand so your whole body is in view.</p>
+        <div class="row">
+          <button id="camera-toggle" class="primary">Start camera</button>
+          <label><input type="checkbox" id="live-mirror" checked> Mirror</label>
+        </div>
+        <div class="row">
+          <label><input type="checkbox" id="live-hands"> Fingers</label>
+          <label><input type="checkbox" id="live-face"> Face</label>
+        </div>
+        <p id="live-status" class="info"></p>
+      </section>
+
+      <section class="card" id="animate-card">
         <h2><b>3</b> Animate</h2>
         <label class="field">Quality <select id="quality"></select></label>
         <div class="row">
@@ -77,7 +95,7 @@
         <label><input type="checkbox" id="auto-level" checked> Correct camera tilt</label>
       </section>
 
-      <section class="card">
+      <section class="card" id="download-card">
         <h2><b>5</b> Download</h2>
         <button id="save-glb" class="primary" disabled>Animated model (.glb)</button>
         <button id="save-bvh" disabled>Motion capture (.bvh)</button>
