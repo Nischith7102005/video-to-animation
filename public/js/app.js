@@ -10,9 +10,10 @@ import { loadModelFiles } from './model/loader.js';
 import { createMannequin } from './model/mannequin.js';
 import { setupModel } from './model/setup.js';
 import { buildMotion } from './motion/build.js';
+import { LIVE_WINDOW_SECONDS, LivePose } from './motion/live.js';
 import { BODY_BONES, boneLabel } from './rig/bones.js';
 import { bakeConstraints } from './rig/constraints.js';
-import { createSolver, solveFrame, retarget } from './rig/retarget.js';
+import { retarget } from './rig/retarget.js';
 import { processingSize, seek, surveyVideo, Tracker, trackVideo, videoDuration } from './tracking/tracker.js';
 import { Overlay } from './view/overlay.js';
 import { Viewer } from './view/viewer.js';
@@ -50,21 +51,22 @@ const state = {
 window.app = state; // handy for debugging from the browser console
 
 // Live camera feed: a rolling window of detections turned into motion every frame.
-const LIVE_WINDOW_SECONDS = 1.0; // how much history the smoothing looks at
 const live = {
   active: false,
   restarting: false,
   stream: null,
   window: [], // raw per-frame detections (same shape trackVideo produces)
   blendNames: null,
-  solver: null,
-  solverModel: null,
+  pose: new LivePose(), // turns that window into bone rotations on the model
   busy: false,
   size: null,
   fps: 30,
   clock: 0,
   lastTick: 0,
   hadVideo: false,
+  tracking: false, // is a person being found right now
+  errors: 0, // consecutive failures of the detection loop
+  errorUntil: 0, // do not overwrite an error message with the tracking status
 };
 
 function status(message, isError = false) {
@@ -74,7 +76,14 @@ function status(message, isError = false) {
 
 function fail(error, context) {
   console.error(error);
-  status(`${context}: ${error?.message ?? error}`, true);
+  const message = `${context}: ${error?.message ?? error}`;
+  status(message, true);
+  // The card that holds #status is hidden in live mode, so say it next to the
+  // camera controls as well.
+  if (state.mode === 'live') {
+    live.errorUntil = performance.now() + 10000;
+    setCameraStatus(message);
+  }
 }
 
 function updateButtons() {
@@ -83,8 +92,16 @@ function updateButtons() {
   $('animate').disabled = !ready;
   const done = !state.busy && !isLive && !!state.result;
   for (const id of ['save-glb', 'save-bvh', 'save-video']) $(id).disabled = !done;
-  for (const id of ['model-input', 'video-input', 'mannequin', 'set-start', 'set-end', 'reset-trim', 'quality',
-    'use-hands', 'use-face']) $(id).disabled = state.busy || isLive;
+  // The model can be swapped at any time, also while the camera is running.
+  for (const id of ['model-input', 'mannequin', 'quality']) $(id).disabled = state.busy;
+  for (const id of ['video-input', 'set-start', 'set-end', 'reset-trim', 'use-hands', 'use-face']) {
+    $(id).disabled = state.busy || isLive;
+  }
+  // These only mean something when following a video: a live character stays put.
+  for (const id of ['root-motion', 'ground-feet', 'foot-lock', 'mirror']) {
+    $(id).disabled = isLive;
+    $(id).parentElement.title = isLive ? 'Applies to a video. The live character stays in place.' : '';
+  }
   $('play').disabled = $('scrub').disabled = state.busy || !state.videoReady || isLive;
   $('mapping-list').querySelectorAll('select').forEach((s) => { s.disabled = state.busy; });
 }
@@ -159,6 +176,8 @@ function rebuildModel(warnings = state.loaded.warnings) {
   renderModelInfo(state.model, warnings);
   renderMapping(state.model);
   state.result = null;
+  live.pose.reset(); // the bones this solver works on just changed
+  if (live.active) zeroMorphs(state.model);
   applyMotion();
 }
 
@@ -174,9 +193,15 @@ async function loadModel(files) {
   state.busy = true;
   updateButtons();
   status('Loading the model…');
+  if (live.active) setCameraStatus('Loading the model…');
   try {
     setLoaded(await loadModelFiles(files, { renderer: state.viewer?.renderer }));
     status('');
+    if (live.active) {
+      live.tracking = false; // announce the new model on the next frame
+      live.errorUntil = 0;
+      setCameraStatus('Tracking with the new model.');
+    }
   } catch (error) {
     fail(error, 'Could not load the model');
   } finally {
@@ -375,7 +400,10 @@ function liveBegin() {
 function setMode(mode) {
   if (mode === state.mode) return;
   if (state.busy) { status('Wait for the current job to finish first.', true); return; }
-  if (mode === 'live' && !state.model?.rig) { status('Load a 3D model first (or use the mannequin).', true); return; }
+  if (mode === 'live' && !state.model?.rig) {
+    status('Load a 3D model first (or press "Use the built-in mannequin").', true);
+    return;
+  }
   if (mode === 'batch') stopLive();
   state.mode = mode;
   for (const btn of document.querySelectorAll('#modes button')) {
@@ -398,52 +426,167 @@ function setMode(mode) {
   updateButtons();
 }
 
+/** What to tell the user when the camera cannot be opened. */
+function cameraProblem(error) {
+  const inFrame = window.self !== window.top;
+  // An embedding page (a preview pane, say) can forbid the camera altogether,
+  // and then no permission prompt ever appears.
+  const frameForbids = inFrame && document.featurePolicy?.allowsFeature
+    && !document.featurePolicy.allowsFeature('camera');
+  if (frameForbids) {
+    return 'The page around the app does not allow the camera. Open the app in its own tab (link above), then press Start camera again.';
+  }
+  if (!window.isSecureContext) {
+    return 'The camera only works over https:// or on localhost. Open the app at http://localhost:8080, or serve it with a certificate.';
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    return 'This browser does not give pages access to the camera. Use a current Chrome, Edge or Firefox.';
+  }
+  switch (error?.name) {
+    case 'NotAllowedError':
+    case 'SecurityError':
+    case 'PermissionDeniedError':
+      return inFrame
+        ? 'The browser blocked the camera inside this frame. Open the app in its own tab (link above), then press Start camera again.'
+        : 'Camera access was blocked. Allow the camera for this page (the icon in the address bar) and press Start camera again.';
+    case 'NotFoundError':
+    case 'DevicesNotFoundError':
+      return 'No camera was found. Plug one in, or check that it is switched on.';
+    case 'NotReadableError':
+    case 'TrackStartError':
+      return 'The camera is being used by another program or tab. Close it and press Start camera again.';
+    case 'OverconstrainedError':
+      return 'This camera cannot provide the requested video size.';
+    case 'TimeoutError':
+      return 'The camera did not answer. The browser may be waiting for a permission prompt behind this window: allow the camera, then press Start camera again.';
+    case 'NotSupportedError':
+      return inFrame
+        ? 'This browser will not hand the camera to a page inside a frame. Open the app in its own tab (link above) and try again.'
+        : 'This browser will not give the page a camera stream here. Try a current Chrome, Edge or Firefox.';
+    default: {
+      const detail = error?.message ?? String(error ?? 'unknown reason');
+      return `The camera could not be opened (${error?.name ? `${error.name}: ` : ''}${detail}).`;
+    }
+  }
+}
+
+/**
+ * Asks for a camera stream. Some cameras refuse the ideal size or resolution,
+ * so the request is relaxed if the first attempt is rejected.
+ */
+async function requestCamera() {
+  const attempts = [
+    { video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }, audio: false },
+    { video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+    { video: true, audio: false },
+  ];
+  let error;
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (failure) {
+      error = failure;
+      // only a picky constraint is worth retrying; a refusal is final
+      if (!['OverconstrainedError', 'TypeError', 'NotFoundError'].includes(failure?.name)) throw failure;
+    }
+  }
+  throw error;
+}
+
+/**
+ * A permission prompt the user never sees (it can open behind the window) would
+ * otherwise wait for ever, leaving a disabled button and a black pane.
+ */
+async function openCamera(timeoutMs = 20000) {
+  const request = requestCamera();
+  let timer;
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error('the camera did not answer'), { name: 'TimeoutError' })), timeoutMs);
+  });
+  try {
+    return await Promise.race([request, timeout]);
+  } catch (error) {
+    // if the camera turns up after all, let go of it again
+    request.then((stream) => stream.getTracks().forEach((track) => track.stop()), () => {});
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Resolves once the video element is actually showing a picture. A stream that
+ * never produces one (a broken driver, a virtual camera) must not leave the
+ * user looking at a black pane forever.
+ */
+function videoShowsPicture(element, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(poll);
+      clearTimeout(timer);
+      element.removeEventListener('error', onError);
+      if (error) reject(error); else resolve();
+    };
+    const onError = () => finish(new Error('the browser could not show the camera picture'));
+    const poll = setInterval(() => {
+      if (element.videoWidth > 0 && element.readyState >= 2) finish();
+    }, 100);
+    const timer = setTimeout(() => finish(new Error('the camera did not start in time')), timeoutMs);
+    element.addEventListener('error', onError);
+  });
+}
+
 async function startLive() {
-  if (!state.model?.rig) { setCameraStatus('Load a 3D model first (or use the mannequin).'); return; }
+  if (!state.model?.rig) { setCameraStatus('Load a 3D model first (or use the built-in mannequin).'); return; }
   if (state.busy || live.active) return;
   live.active = true;
   live.window = [];
   live.blendNames = null;
-  live.solver = null;
-  live.solverModel = null;
+  live.pose.reset();
   live.busy = false;
   live.restarting = false;
   live.clock = 0;
   live.lastTick = 0;
+  live.tracking = false;
+  live.errors = 0;
   live.hadVideo = state.videoReady;
   state.videoReady = false;
   updateButtons();
   $('camera-toggle').disabled = true;
   setCameraStatus('Requesting the camera…');
   try {
-    if (!navigator.mediaDevices?.getUserMedia) throw new Error('this browser does not allow camera access');
     const settings = liveSettings();
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
-      audio: false,
-    });
+    const stream = await openCamera();
     live.stream = stream;
-    const loaded = once(video, 'loadeddata');
-    video.srcObject = stream;
+    setCameraStatus('Waiting for the camera picture…');
     video.muted = true;
-    await loaded;
+    video.srcObject = stream;
+    await videoShowsPicture(video);
     await video.play().catch(() => {});
     live.size = processingSize(video, settings.longSide);
     live.fps = 30; // refined by measurement once frames flow
-    live.solverModel = null;
 
     state.viewer?.clearAnimation();
+    state.viewer?.resetPose();
     zeroMorphs(state.model);
+    setCameraStatus('Loading the motion models…');
     await ensureTracker(settings);
     await liveBegin();
 
     setMirrorClass($('live-mirror').checked);
+    $('video-empty').hidden = true;
     $('camera-toggle').textContent = 'Stop camera';
+    status('');
     setCameraStatus('Tracking. Stand so your whole body is in view.');
     scheduleLive();
   } catch (error) {
     stopLive();
-    fail(error, 'Could not start the camera');
+    const reason = cameraProblem(error);
+    setCameraStatus(reason);
+    fail(new Error(reason), 'Could not start the camera');
   } finally {
     $('camera-toggle').disabled = false;
     updateButtons();
@@ -460,34 +603,40 @@ function stopLive() {
   live.restarting = false;
   live.window = [];
   live.blendNames = null;
-  live.solver = null;
-  live.solverModel = null;
+  live.tracking = false;
+  live.errors = 0;
+  live.errorUntil = 0;
+  live.pose.reset();
   state.liveFrame = null;
   live.stream?.getTracks().forEach((t) => t.stop());
   live.stream = null;
   setMirrorClass(false);
+  $('video-empty').hidden = live.hadVideo;
   $('camera-toggle').textContent = 'Start camera';
   setCameraStatus('');
   state.viewer?.clearAnimation();
+  state.viewer?.resetPose();
   if (video.srcObject) restoreVideoAfterLive();
 }
 
 /** Puts the uploaded batch video back into the <video> element once the camera lets go of it. */
 async function restoreVideoAfterLive() {
   const hadVideo = live.hadVideo;
-  const loaded = hadVideo ? once(video, 'loadeddata') : null;
   video.srcObject = null; // assigning srcObject re-runs the load algorithm, so the file comes back
-  if (!hadVideo) return;
+  state.videoReady = false;
+  if (!hadVideo) { updateButtons(); return; }
   try {
-    await loaded;
+    await videoShowsPicture(video, 10000);
     await seek(video, state.trim.start);
     state.videoReady = true;
     $('video-empty').hidden = true;
     $('trim').hidden = false;
-    updateButtons();
   } catch (error) {
-    fail(error, 'Could not restore the video');
+    $('video-empty').hidden = false;
+    $('trim').hidden = true;
+    fail(error, 'Could not restore the video. Choose it again.');
   }
+  updateButtons();
 }
 
 async function reconfigureLive() {
@@ -499,6 +648,7 @@ async function reconfigureLive() {
     live.window = [];
     live.blendNames = null;
     await liveBegin();
+    live.tracking = false; // announce again once frames are coming in
     setCameraStatus('Tracking with the updated settings.');
   } catch (error) {
     fail(error, 'Could not update the camera settings');
@@ -508,6 +658,7 @@ async function reconfigureLive() {
 }
 
 function pushLiveFrame(frame) {
+  live.errors = 0;
   live.window.push(frame);
   const max = Math.max(4, Math.round(live.fps * LIVE_WINDOW_SECONDS));
   while (live.window.length > max) live.window.shift();
@@ -517,48 +668,28 @@ function pushLiveFrame(frame) {
 function applyLive() {
   const model = state.model;
   if (!model?.rig || !live.size) return;
-  if (live.solverModel !== model) {
-    live.solver = createSolver(model.rig);
-    live.solverModel = model;
-  }
-  const T = live.window.length;
-  if (T < 4 || live.window.filter((f) => f.pose).length < 2) return;
-  const fps = live.fps;
-  const raw = {
+  const result = live.pose.update(model, live.window, {
+    fps: live.fps,
     width: live.size.width,
     height: live.size.height,
-    fps,
-    start: 0,
     blendNames: live.blendNames,
-    frames: live.window.map((f, t) => ({ ...f, time: t / fps, duplicate: false })),
-  };
-  let motion;
-  try {
-    motion = buildMotion(raw, { smoothing: Number($('smoothing').value), autoLevel: $('auto-level').checked });
-  } catch {
-    return; // nobody in the window right now; keep the last pose
+    mirror: $('live-mirror').checked,
+    yaw: Number($('yaw').value),
+    fingers: $('live-hands').checked,
+    smoothing: Number($('smoothing').value),
+    autoLevel: $('auto-level').checked,
+    headPitch: 10,
+  });
+  // Say what the camera is seeing, so a black pane or a frozen character is not
+  // mistaken for the app being broken.
+  const found = result.seen > 0;
+  if (found !== live.tracking && performance.now() > live.errorUntil) {
+    live.tracking = found;
+    setCameraStatus(found
+      ? 'Following you.'
+      : 'Nobody in view. Step back so your whole body, head to feet, is in the picture.');
   }
-  const mirror = $('live-mirror').checked;
-  const opts = { mirror, yaw: Number($('yaw').value), fingers: $('live-hands').checked, headPitch: 10 };
-  const last = T - 1;
-  const D = solveFrame(model.rig, motion, last, opts);
-  if (model.rig.headOnly) {
-    // a head without a body only turns: everything else stays at rest
-    for (const bone of Object.keys(D)) if (bone !== 'head') D[bone] = new THREE.Quaternion();
-  }
-  // Write the solved local rotations straight onto the model's bones (in place: no hips travel).
-  const { localQuats } = live.solver.apply(D);
-  model.rig.nodes.forEach((node, i) => node.quaternion.copy(localQuats[i]));
-
-  if (model.faceChannels.length && motion.face) {
-    const tracks = faceTracks(model.faceChannels, motion.face, { mirror });
-    for (const [mesh, values] of tracks) {
-      const len = mesh.morphTargetInfluences.length;
-      const base = last * len;
-      for (let i = 0; i < len; i++) mesh.morphTargetInfluences[i] = values[base + i];
-    }
-  }
-  state.viewer.dirty = true;
+  if (result.applied && state.viewer) state.viewer.dirty = true;
 }
 
 function scheduleLive() {
@@ -595,7 +726,16 @@ async function liveGrab() {
     applyLive();
     live.clock++;
   } catch (error) {
-    if (live.active) console.error('Live tracking error', error);
+    // A frame that was still being read when the tracker was swapped out is not
+    // a failure: the next frame is read by the new tracker.
+    if (live.active && !/cancel/i.test(String(error?.message ?? ''))) {
+      console.error('Live tracking error', error);
+      live.errors++;
+      // One failure is a hiccup; a run of them means tracking has really stopped.
+      if (live.errors === 3) {
+        setCameraStatus(`Live tracking is not working: ${error?.message ?? error}. Press Stop camera and start again.`);
+      }
+    }
   } finally {
     live.busy = false;
   }
@@ -781,6 +921,11 @@ function wire() {
     btn.addEventListener('click', () => setMode(btn.dataset.mode));
   }
   $('camera-toggle').addEventListener('click', () => { if (live.active) stopLive(); else startLive(); });
+  // A preview that embeds the app in a frame may be barred from the camera, so
+  // offer a way to open the very same page as a normal tab.
+  const embedded = window.self !== window.top;
+  $('open-tab').hidden = !embedded;
+  $('open-tab').addEventListener('click', () => window.open(window.location.href, '_blank', 'noopener'));
   $('live-mirror').addEventListener('change', () => { setMirrorClass(live.active && $('live-mirror').checked); });
   for (const id of ['live-hands', 'live-face']) $(id).addEventListener('change', () => reconfigureLive());
   $('model-input').addEventListener('change', (e) => { loadModel([...e.target.files]); e.target.value = ''; });
@@ -827,7 +972,10 @@ function wire() {
     status('Actor selected. Press Animate.');
   });
 
-  $('quality').addEventListener('change', applyTier);
+  $('quality').addEventListener('change', () => {
+    applyTier();
+    if (live.active) reconfigureLive();
+  });
   $('animate').addEventListener('click', animate);
   $('cancel').addEventListener('click', () => state.abort?.abort());
 

@@ -132,6 +132,13 @@ export class Viewer {
     this.dirty = true;
   }
 
+  /** Puts the model back into its rest pose (after live tracking, for example). */
+  resetPose() {
+    if (!this.model) return;
+    applyRestPose(this.model.skeleton.nodes);
+    this.dirty = true;
+  }
+
   setSkeletonVisible(visible) {
     this.showBones = visible;
     this.dirty = true;
