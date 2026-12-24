@@ -12,8 +12,8 @@ import { setupModel } from './model/setup.js';
 import { buildMotion } from './motion/build.js';
 import { BODY_BONES, boneLabel } from './rig/bones.js';
 import { bakeConstraints } from './rig/constraints.js';
-import { retarget } from './rig/retarget.js';
-import { seek, surveyVideo, Tracker, trackVideo, videoDuration } from './tracking/tracker.js';
+import { createSolver, solveFrame, retarget } from './rig/retarget.js';
+import { processingSize, seek, surveyVideo, Tracker, trackVideo, videoDuration } from './tracking/tracker.js';
 import { Overlay } from './view/overlay.js';
 import { Viewer } from './view/viewer.js';
 
@@ -45,8 +45,27 @@ const state = {
   busy: false,
   capturing: false,
   abort: null,
+  mode: 'batch',
 };
 window.app = state; // handy for debugging from the browser console
+
+// Live camera feed: a rolling window of detections turned into motion every frame.
+const LIVE_WINDOW_SECONDS = 1.0; // how much history the smoothing looks at
+const live = {
+  active: false,
+  restarting: false,
+  stream: null,
+  window: [], // raw per-frame detections (same shape trackVideo produces)
+  blendNames: null,
+  solver: null,
+  solverModel: null,
+  busy: false,
+  size: null,
+  fps: 30,
+  clock: 0,
+  lastTick: 0,
+  hadVideo: false,
+};
 
 function status(message, isError = false) {
   $('status').textContent = message;
@@ -59,13 +78,14 @@ function fail(error, context) {
 }
 
 function updateButtons() {
-  const ready = !state.busy && state.videoReady && state.model?.rig;
+  const isLive = state.mode === 'live';
+  const ready = !state.busy && !isLive && state.videoReady && state.model?.rig;
   $('animate').disabled = !ready;
-  const done = !state.busy && !!state.result;
+  const done = !state.busy && !isLive && !!state.result;
   for (const id of ['save-glb', 'save-bvh', 'save-video']) $(id).disabled = !done;
   for (const id of ['model-input', 'video-input', 'mannequin', 'set-start', 'set-end', 'reset-trim', 'quality',
-    'use-hands', 'use-face']) $(id).disabled = state.busy;
-  $('play').disabled = $('scrub').disabled = state.busy || !state.videoReady;
+    'use-hands', 'use-face']) $(id).disabled = state.busy || isLive;
+  $('play').disabled = $('scrub').disabled = state.busy || !state.videoReady || isLive;
   $('mapping-list').querySelectorAll('select').forEach((s) => { s.disabled = state.busy; });
 }
 
@@ -334,6 +354,254 @@ async function animate() {
   }
 }
 
+// ------------------------------------------------------------------ live feed
+
+function setCameraStatus(message) {
+  $('live-status').textContent = message ?? '';
+}
+
+function setMirrorClass(on) {
+  $('source-pane').classList.toggle('mirror', !!on);
+}
+
+function liveSettings() {
+  return { ...settingsFor(currentTier(), state.hw), hands: $('live-hands').checked, face: $('live-face').checked };
+}
+
+function liveBegin() {
+  return state.tracker.call('begin', { aspect: live.size.width / live.size.height, hint: null, crop: false, numPoses: 1 });
+}
+
+function setMode(mode) {
+  if (mode === state.mode) return;
+  if (state.busy) { status('Wait for the current job to finish first.', true); return; }
+  if (mode === 'live' && !state.model?.rig) { status('Load a 3D model first (or use the mannequin).', true); return; }
+  if (mode === 'batch') stopLive();
+  state.mode = mode;
+  for (const btn of document.querySelectorAll('#modes button')) {
+    const on = btn.dataset.mode === mode;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-selected', String(on));
+  }
+  const isLive = mode === 'live';
+  $('live-card').hidden = !isLive;
+  $('video-card').hidden = isLive;
+  $('animate-card').hidden = isLive;
+  $('download-card').hidden = isLive;
+  document.body.classList.toggle('live', isLive);
+  if (isLive) status('Press Start camera. The 3D character copies you in real time.');
+  else {
+    state.liveFrame = null;
+    status(state.videoReady ? 'Ready. Press Animate.' : '');
+    if (state.motion) applyMotion();
+  }
+  updateButtons();
+}
+
+async function startLive() {
+  if (!state.model?.rig) { setCameraStatus('Load a 3D model first (or use the mannequin).'); return; }
+  if (state.busy || live.active) return;
+  live.active = true;
+  live.window = [];
+  live.blendNames = null;
+  live.solver = null;
+  live.solverModel = null;
+  live.busy = false;
+  live.restarting = false;
+  live.clock = 0;
+  live.lastTick = 0;
+  live.hadVideo = state.videoReady;
+  state.videoReady = false;
+  updateButtons();
+  $('camera-toggle').disabled = true;
+  setCameraStatus('Requesting the camera…');
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('this browser does not allow camera access');
+    const settings = liveSettings();
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+      audio: false,
+    });
+    live.stream = stream;
+    const loaded = once(video, 'loadeddata');
+    video.srcObject = stream;
+    video.muted = true;
+    await loaded;
+    await video.play().catch(() => {});
+    live.size = processingSize(video, settings.longSide);
+    live.fps = 30; // refined by measurement once frames flow
+    live.solverModel = null;
+
+    state.viewer?.clearAnimation();
+    zeroMorphs(state.model);
+    await ensureTracker(settings);
+    await liveBegin();
+
+    setMirrorClass($('live-mirror').checked);
+    $('camera-toggle').textContent = 'Stop camera';
+    setCameraStatus('Tracking. Stand so your whole body is in view.');
+    scheduleLive();
+  } catch (error) {
+    stopLive();
+    fail(error, 'Could not start the camera');
+  } finally {
+    $('camera-toggle').disabled = false;
+    updateButtons();
+  }
+}
+
+function zeroMorphs(model) {
+  model.root.traverse((o) => { if (o.isMesh && o.morphTargetInfluences) o.morphTargetInfluences.fill(0); });
+}
+
+function stopLive() {
+  if (!live.active && !live.stream) return;
+  live.active = false;
+  live.restarting = false;
+  live.window = [];
+  live.blendNames = null;
+  live.solver = null;
+  live.solverModel = null;
+  state.liveFrame = null;
+  live.stream?.getTracks().forEach((t) => t.stop());
+  live.stream = null;
+  setMirrorClass(false);
+  $('camera-toggle').textContent = 'Start camera';
+  setCameraStatus('');
+  state.viewer?.clearAnimation();
+  if (video.srcObject) restoreVideoAfterLive();
+}
+
+/** Puts the uploaded batch video back into the <video> element once the camera lets go of it. */
+async function restoreVideoAfterLive() {
+  const hadVideo = live.hadVideo;
+  const loaded = hadVideo ? once(video, 'loadeddata') : null;
+  video.srcObject = null; // assigning srcObject re-runs the load algorithm, so the file comes back
+  if (!hadVideo) return;
+  try {
+    await loaded;
+    await seek(video, state.trim.start);
+    state.videoReady = true;
+    $('video-empty').hidden = true;
+    $('trim').hidden = false;
+    updateButtons();
+  } catch (error) {
+    fail(error, 'Could not restore the video');
+  }
+}
+
+async function reconfigureLive() {
+  if (!live.active) return;
+  live.restarting = true;
+  try {
+    const settings = liveSettings();
+    await ensureTracker(settings);
+    live.window = [];
+    live.blendNames = null;
+    await liveBegin();
+    setCameraStatus('Tracking with the updated settings.');
+  } catch (error) {
+    fail(error, 'Could not update the camera settings');
+  } finally {
+    live.restarting = false;
+  }
+}
+
+function pushLiveFrame(frame) {
+  live.window.push(frame);
+  const max = Math.max(4, Math.round(live.fps * LIVE_WINDOW_SECONDS));
+  while (live.window.length > max) live.window.shift();
+}
+
+/** Turns the latest rolling window of detections into bone rotations on the 3D model. */
+function applyLive() {
+  const model = state.model;
+  if (!model?.rig || !live.size) return;
+  if (live.solverModel !== model) {
+    live.solver = createSolver(model.rig);
+    live.solverModel = model;
+  }
+  const T = live.window.length;
+  if (T < 4 || live.window.filter((f) => f.pose).length < 2) return;
+  const fps = live.fps;
+  const raw = {
+    width: live.size.width,
+    height: live.size.height,
+    fps,
+    start: 0,
+    blendNames: live.blendNames,
+    frames: live.window.map((f, t) => ({ ...f, time: t / fps, duplicate: false })),
+  };
+  let motion;
+  try {
+    motion = buildMotion(raw, { smoothing: Number($('smoothing').value), autoLevel: $('auto-level').checked });
+  } catch {
+    return; // nobody in the window right now; keep the last pose
+  }
+  const mirror = $('live-mirror').checked;
+  const opts = { mirror, yaw: Number($('yaw').value), fingers: $('live-hands').checked, headPitch: 10 };
+  const last = T - 1;
+  const D = solveFrame(model.rig, motion, last, opts);
+  if (model.rig.headOnly) {
+    // a head without a body only turns: everything else stays at rest
+    for (const bone of Object.keys(D)) if (bone !== 'head') D[bone] = new THREE.Quaternion();
+  }
+  // Write the solved local rotations straight onto the model's bones (in place: no hips travel).
+  const { localQuats } = live.solver.apply(D);
+  model.rig.nodes.forEach((node, i) => node.quaternion.copy(localQuats[i]));
+
+  if (model.faceChannels.length && motion.face) {
+    const tracks = faceTracks(model.faceChannels, motion.face, { mirror });
+    for (const [mesh, values] of tracks) {
+      const len = mesh.morphTargetInfluences.length;
+      const base = last * len;
+      for (let i = 0; i < len; i++) mesh.morphTargetInfluences[i] = values[base + i];
+    }
+  }
+  state.viewer.dirty = true;
+}
+
+function scheduleLive() {
+  if (!live.active) return;
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(() => liveGrab());
+  else requestAnimationFrame(() => liveGrab());
+}
+
+async function liveGrab() {
+  if (!live.active) return;
+  if (live.busy || live.restarting || video.readyState < 2 || !video.videoWidth) { scheduleLive(); return; }
+  live.busy = true;
+  try {
+    const bitmap = await createImageBitmap(video, {
+      resizeWidth: live.size.width,
+      resizeHeight: live.size.height,
+      resizeQuality: 'medium',
+    });
+    const result = await state.tracker.call('frame', { bitmap, time: performance.now() / 1000 }, [bitmap]);
+    if (!live.active) return;
+    // measure the real processing rate so motion timing matches what the camera delivers
+    const now = performance.now();
+    if (live.lastTick) {
+      const measured = 1000 / Math.max(1, now - live.lastTick);
+      live.fps = Math.min(30, Math.max(5, live.fps * 0.9 + measured * 0.1));
+    }
+    live.lastTick = now;
+    if (result.face) {
+      live.blendNames ??= result.face.names;
+      delete result.face.names;
+    }
+    state.liveFrame = result;
+    pushLiveFrame(result);
+    applyLive();
+    live.clock++;
+  } catch (error) {
+    if (live.active) console.error('Live tracking error', error);
+  } finally {
+    live.busy = false;
+  }
+  scheduleLive();
+}
+
 // ------------------------------------------------------------------ motion
 
 function retargetOptions() {
@@ -477,7 +745,7 @@ function overlayFrame() {
 function loop() {
   requestAnimationFrame(loop);
   if (state.capturing) return;
-  if (state.videoReady && !state.busy) {
+  if (state.mode === 'batch' && state.videoReady && !state.busy) {
     const { start, end } = playRange();
     // Playback loops. A video that runs to its very end reports itself paused.
     if (video.ended && state.playing) {
@@ -492,8 +760,8 @@ function loop() {
     $('time').textContent = `${video.currentTime.toFixed(1)} / ${state.duration.toFixed(1)} s`;
     $('play').textContent = video.paused ? '▶' : '❚❚';
   }
-  const hint = state.hint && !state.busy && Math.abs(video.currentTime - state.hint.time) < 0.25 ? state.hint : null;
-  overlay.draw({ frame: state.videoReady ? overlayFrame() : null, hint });
+  const hint = state.hint && !state.busy && state.mode === 'batch' && Math.abs(video.currentTime - state.hint.time) < 0.25 ? state.hint : null;
+  overlay.draw({ frame: overlayFrame(), hint });
   state.viewer?.render();
 }
 
@@ -502,11 +770,19 @@ function loop() {
 function route(files) {
   if (!files.length) return;
   const clip = files.find((f) => f.type.startsWith('video/') || VIDEO_TYPES.test(f.name));
-  if (clip) loadVideo(clip);
-  else loadModel(files);
+  if (clip) {
+    if (state.mode === 'live') setMode('batch');
+    loadVideo(clip);
+  } else loadModel(files);
 }
 
 function wire() {
+  for (const btn of document.querySelectorAll('#modes button')) {
+    btn.addEventListener('click', () => setMode(btn.dataset.mode));
+  }
+  $('camera-toggle').addEventListener('click', () => { if (live.active) stopLive(); else startLive(); });
+  $('live-mirror').addEventListener('change', () => { setMirrorClass(live.active && $('live-mirror').checked); });
+  for (const id of ['live-hands', 'live-face']) $(id).addEventListener('change', () => reconfigureLive());
   $('model-input').addEventListener('change', (e) => { loadModel([...e.target.files]); e.target.value = ''; });
   $('video-input').addEventListener('change', (e) => { loadVideo(e.target.files[0]); e.target.value = ''; });
   for (const zone of [$('model-drop'), $('video-drop')]) {
