@@ -32,6 +32,12 @@ have not been tried.
 
 ## Use it
 
+**From video** follows an actor in a clip you already have. **Live camera** does
+the same with your webcam, in real time: press *Start camera* and the character
+on the right copies you as you move (no recording, nothing to download). The
+camera only works on `http://localhost` or `https://`, and the browser asks for
+permission the first time.
+
 1. **3D model** – `.glb`, `.gltf`, `.vrm`, `.fbx`, `.obj`, `.stl`, or a `.zip`
    with the model and its textures. Or start with the built-in mannequin.
    - Rigged humanoids give the best results. Bones are matched automatically;
@@ -39,6 +45,8 @@ have not been tried.
    - A model without a skeleton gets one generated (best in a T or A pose). Use
      the *Turn* buttons if it stands the wrong way.
    - A head with facial blendshapes (ARKit names) is animated as a head.
+   - The model can be swapped at any time, including while the camera is
+     running.
 2. **Video** – one person, whole body in view, steady camera and even light work
    best. If several people are in it, click the one to follow. *Start here* and
    *End here* trim it.
@@ -52,6 +60,12 @@ have not been tried.
      Unreal, Godot, three.js and others.
    - *Motion capture (.bvh)* – just the movement.
    - *Preview video* – MP4 or WebM, depending on the browser.
+
+In live mode the character stays where it is (it does not walk across the
+floor), so *Move across the floor*, *Keep feet on the ground* and *Stop feet from
+sliding* do not apply. *Smoothing*, *Turn*, *Mirror* and *Correct camera tilt*
+do. The status line under *Start camera* says whether a person is being
+followed, so a still character is never a guess.
 
 ## Speed and quality
 
@@ -113,16 +127,18 @@ node scripts/vendor.mjs            # download them again (needs internet)
 
 ## Where to continue from
 
-**Where it stands (22 December 2026).** The whole path works: load a model and a
-video, track, adjust and download. It has been exercised in headless Chromium on
-a 2-core Linux machine without a GPU, using rigged, VRM, FBX and unrigged test
-models. `npm test` covers retargeting, motion cleanup, actor picking, skeleton
-generation and export. The browser checks were throwaway scripts with test
-videos that are not in the repository.
+**Where it stands (24 December 2026).** The whole path works: load a model and a
+video, track, adjust and download, and the live camera drives the same model in
+real time. It has been exercised in headless Chromium on a 2-core Linux machine
+without a GPU, using rigged, VRM, FBX and unrigged test models, and with a
+recorded clip played back as a fake webcam. `npm test` covers retargeting, motion
+cleanup, actor picking, skeleton generation, live posing and export. The browser
+checks were throwaway scripts with test videos that are not in the repository.
 
 **Not yet tried**
 
-- A real GPU. That code path only ran on software emulation, so timings and the
+- A real webcam (the live mode was checked with a fake camera device), and a
+  real GPU. That code path only ran on software emulation, so timings and the
   High / Ultra tiers need checking on real hardware, as does how smooth the
   exported preview video is.
 - `start.bat` on Windows, the launchers on macOS, and Firefox or Safari.
