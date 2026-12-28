@@ -8,6 +8,9 @@
 import * as THREE from '../../vendor/three/core/three.module.js';
 import { faceTracks } from '../model/expressions.js';
 import { createSolver, solveFrame } from '../rig/retarget.js';
+import { HeadStabilizer, headRelative, setHeadRelative } from '../rig/anatomy.js';
+import { avoidBodyCollisions } from '../rig/collision.js';
+import { POSE_COUNT } from '../tracking/landmarks.js';
 import { buildMotion } from './build.js';
 
 /** How much history the smoothing looks at, in seconds. */
@@ -20,12 +23,14 @@ export class LivePose {
   constructor() {
     this.model = null;
     this.solver = null;
+    this.head = new HeadStabilizer();
   }
 
   /** Drops the cached forward-kinematics solver (a new model, or a new rig). */
   reset() {
     this.model = null;
     this.solver = null;
+    this.head.reset();
   }
 
   /**
@@ -43,11 +48,13 @@ export class LivePose {
     if (!rig) return { applied: false, seen: 0, people: 0 };
     const seen = frames.reduce((count, frame) => count + (frame?.pose ? 1 : 0), 0);
     const people = frames.length ? (frames[frames.length - 1].people ?? 0) : 0;
+    if (seen === 0) this.head.reset();
     if (frames.length < MIN_FRAMES || seen < 2) return { applied: false, seen, people };
 
     if (this.model !== model || this.solver === null) {
       this.solver = createSolver(rig);
       this.model = model;
+      this.head.reset();
     }
 
     const fps = options.fps > 0 ? options.fps : 30;
@@ -75,10 +82,26 @@ export class LivePose {
       yaw: options.yaw ?? 0,
       fingers: !!options.fingers,
       headPitch: options.headPitch ?? 10,
+      anatomy: options.anatomy !== false,
     });
     if (rig.headOnly) {
       // a head without a body only turns: everything else stays at rest
       for (const bone of Object.keys(deltas)) if (bone !== 'head') deltas[bone] = new THREE.Quaternion();
+    }
+    if (options.headStabilize !== false) {
+      const facial = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+      let sum = 0;
+      for (const i of facial) sum += motion.vis[last * POSE_COUNT + i] ?? 0;
+      const poseConfidence = Math.min(1, (sum / facial.length) * 1.5);
+      const confidence = motion.headConfidence ? motion.headConfidence[last] : poseConfidence;
+      const relative = headRelative(deltas.chest, deltas.head);
+      setHeadRelative(deltas, this.head.update(relative, confidence));
+    } else this.head.reset();
+    if (options.collision !== false) {
+      avoidBodyCollisions(rig, this.solver, deltas, null, {
+        iterations: 3,
+        legs: !motion.upperBodyOnly && !rig.headOnly,
+      });
     }
     const { localQuats } = this.solver.apply(deltas);
     // The rig keeps a snapshot of the rest pose; the model on screen is driven

@@ -31,7 +31,7 @@ function modelFor(options = {}) {
 
 /** One frame of the rolling window, as the tracking worker returns it. */
 function detect(model, { frame = 0, pose = null, people = 1 } = {}) {
-  return { time: frame / 30, people, pose, hands: null, face: null, duplicate: false, handsImage: null };
+  return { time: frame / 30, people, pose, hands: null, face: null, head: null, duplicate: false, handsImage: null };
 }
 
 /** Waves with the left arm: a pose the rest pose cannot be mistaken for. */

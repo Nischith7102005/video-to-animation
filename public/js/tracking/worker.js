@@ -12,11 +12,19 @@ let pose = null;
 let hands = null;
 let face = null;
 let trackHands = false; // `hands` may also be loaded just to reject illusions
+let trackFace = false; // face orientation is useful even without expressions
 let delegate = 'CPU';
 let tracker = null;
 let settings = {};
 let clock = 0;
+let inferenceClock = 0;
 let base = 0;
+
+/** VIDEO inference timestamps must never go backwards or be reused by crops. */
+function nextInferenceTimestamp() {
+  inferenceClock = Math.max(inferenceClock + 1, clock);
+  return inferenceClock;
+}
 
 async function createTask(Task, model, options) {
   self.ModuleFactory = createModule; // consumed by every createFromOptions call
@@ -36,24 +44,26 @@ async function createTask(Task, model, options) {
 async function createAll({ poseModel, useHands, useFace }) {
   pose = await createTask(PoseLandmarker, poseModel, {
     runningMode: 'IMAGE', numPoses: 4,
-    minPoseDetectionConfidence: 0.4, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4,
+    minPoseDetectionConfidence: 0.45, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
   });
   // A first inference catches GPU back-ends that only fail when used.
   const canvas = new OffscreenCanvas(256, 256);
   canvas.getContext('2d').fillRect(0, 0, 256, 256);
   pose.detect(canvas);
   trackHands = useHands;
+  trackFace = useFace;
   if (useHands) {
     await createHands();
     hands.detect(canvas);
   }
-  if (useFace) {
-    face = await createTask(FaceLandmarker, 'face_landmarker', {
-      runningMode: 'IMAGE', numFaces: 1, minFaceDetectionConfidence: 0.35, minFacePresenceConfidence: 0.35,
-      outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
-    });
-    face.detect(canvas);
-  }
+  // The face model is also the best available 6DOF head tracker. Keep it
+  // loaded for body-only captures, but only request blendshapes when the user
+  // asked for facial expressions.
+  face = await createTask(FaceLandmarker, 'face_landmarker', {
+    runningMode: 'VIDEO', numFaces: 1, minFaceDetectionConfidence: 0.35, minFacePresenceConfidence: 0.35,
+    outputFaceBlendshapes: useFace, outputFacialTransformationMatrixes: true,
+  });
+  face.detectForVideo(canvas, 0);
 }
 
 async function createHands() {
@@ -122,10 +132,12 @@ function looksOf(bitmap, people) {
 }
 
 /** Detects in part of the frame, reporting positions relative to the whole. */
-async function detectIn(bitmap, region) {
+async function detectIn(bitmap, region, timestamp) {
   const { width, height } = bitmap;
   const image = await cropBitmap(bitmap, region, 640);
-  const people = peopleOf(pose.detect(image));
+  // Cropped shots must retain the pose tracker's temporal state too. Using
+  // detect() here made small actors jump between independent detections.
+  const people = peopleOf(pose.detectForVideo(image, timestamp));
   image.close();
   for (const person of people) {
     for (let i = 0; i < person.norm.length; i += 4) {
@@ -150,10 +162,11 @@ function tiles({ width, height }) {
  * walks past must be recognised before they get close.
  */
 async function detectPeople(bitmap, time) {
-  if (!settings.crop) {
-    clock = Math.max(clock + 1, base + Math.round(time * 1000));
-    return withoutDuplicates(peopleOf(pose.detectForVideo(bitmap, clock)));
-  }
+  // MediaPipe's VIDEO mode is what supplies temporal tracking. It is useful
+  // for crops as well as full frames; a fresh IMAGE detection on every crop
+  // was the source of jittery necks and turning.
+  clock = Math.max(clock + 1, base + Math.round(time * 1000));
+  if (!settings.crop) return withoutDuplicates(peopleOf(pose.detectForVideo(bitmap, nextInferenceTimestamp())));
   const regions = [];
   // look further afield the longer the actor has been missing
   if (tracker.box) {
@@ -161,8 +174,8 @@ async function detectPeople(bitmap, time) {
   }
   if (tracker.lost % 6 === 5) regions.push(...tiles(bitmap));
   const people = [];
-  for (const region of regions) people.push(...await detectIn(bitmap, region));
-  return withoutDuplicates([...people, ...peopleOf(pose.detect(bitmap))]);
+  for (const region of regions) people.push(...await detectIn(bitmap, region, nextInferenceTimestamp()));
+  return withoutDuplicates([...people, ...peopleOf(pose.detectForVideo(bitmap, nextInferenceTimestamp()))]);
 }
 
 /** Hand landmarks from a zoomed crop around each wrist found by the pose model. */
@@ -202,7 +215,7 @@ async function detectHands(bitmap, norm) {
   return { world: out, image: image2d };
 }
 
-async function detectFace(bitmap, norm) {
+async function detectFace(bitmap, norm, timestamp) {
   const { width, height } = bitmap;
   const at = (i) => ({ x: norm[i * 4] * width, y: norm[i * 4 + 1] * height, v: norm[i * 4 + 3] });
   const nose = at(POSE.nose);
@@ -215,7 +228,7 @@ async function detectFace(bitmap, norm) {
   const y = Math.round(Math.min(Math.max(nose.y - size / 2, 0), Math.max(height - size, 0)));
   const region = { x, y, w: Math.floor(Math.min(size, width - x)), h: Math.floor(Math.min(size, height - y)) };
   const image = await cropBitmap(bitmap, region, 384);
-  const result = face.detect(image);
+  const result = face.detectForVideo(image, timestamp);
   image.close();
   const matrix = result.facialTransformationMatrixes?.[0]?.data;
   if (!matrix) return null;
@@ -261,14 +274,20 @@ const handlers = {
     base = clock + 1000;
     // Changing the running mode also resets the model's temporal state.
     await pose.setOptions({ runningMode: 'IMAGE', numPoses });
-    if (!crop) await pose.setOptions({ runningMode: 'VIDEO', numPoses });
+    // Always finish in VIDEO mode. In particular, cropped tracking used to
+    // remain in IMAGE mode and lost the model's temporal tracking state.
+    await pose.setOptions({ runningMode: 'VIDEO', numPoses });
+    if (face) {
+      await face.setOptions({ runningMode: 'IMAGE' });
+      await face.setOptions({ runningMode: 'VIDEO' });
+    }
     return {};
   },
 
   async frame({ bitmap, time }) {
     const people = await withoutIllusions(bitmap, await detectPeople(bitmap, time));
     const index = tracker.pick(people.map((p) => p.norm), looksOf(bitmap, people));
-    const out = { time, people: people.length, pose: null, hands: null, face: null };
+    const out = { time, people: people.length, pose: null, hands: null, face: null, head: null };
     if (index >= 0) {
       out.pose = people[index];
       if (trackHands) {
@@ -276,7 +295,14 @@ const handlers = {
         out.hands = found.world;
         out.handsImage = found.image;
       }
-      if (face) out.face = await detectFace(bitmap, out.pose.norm);
+      if (face) {
+        const found = await detectFace(bitmap, out.pose.norm, nextInferenceTimestamp());
+        if (found) {
+          // Head orientation is independent of facial-expression capture.
+          out.head = { matrix: found.matrix };
+          if (trackFace) out.face = found;
+        }
+      }
     }
     bitmap.close();
     return out;

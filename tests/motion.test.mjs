@@ -28,7 +28,7 @@ const rawFrom = (poses, fps = 30) => ({
   height: 720,
   fps,
   blendNames: null,
-  frames: poses.map((pose, i) => ({ time: i / fps, pose, duplicate: false, hands: null, face: null })),
+  frames: poses.map((pose, i) => ({ time: i / fps, pose, duplicate: false, hands: null, face: null, head: null })),
 });
 
 test('camera translation is recovered from 2D + 3D landmarks', () => {
@@ -206,4 +206,17 @@ test('gap helpers', () => {
   const p = presence([true, false, false, true, false, false, false, false, false], 3, 2);
   assert.deepEqual([...p].slice(0, 4), [1, 1, 1, 1]);
   assert.equal(p[8], 0);
+});
+
+test('head orientation is captured without enabling facial expressions', () => {
+  const lm = landmarks(rigFor().bones);
+  const raw = rawFrom(Array.from({ length: 4 }, () => observe(lm, [0, 0.1, 3])));
+  const q = new THREE.Quaternion().setFromAxisAngle(new V(0, 1, 0), 0.4);
+  const matrix = new THREE.Matrix4().makeRotationFromQuaternion(q).elements;
+  raw.frames.forEach((frame) => { frame.head = { matrix }; frame.face = null; });
+  const motion = buildMotion(raw, { autoLevel: false });
+  assert.ok(motion.head, 'head track should exist when Face is off');
+  assert.equal(motion.face, null, 'expression track should remain off');
+  assert.ok(motion.head.weight[3] > 0.9);
+  assert.ok(motion.headConfidence[3] > 0.9);
 });
