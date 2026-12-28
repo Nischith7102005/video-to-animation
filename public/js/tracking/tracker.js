@@ -168,7 +168,7 @@ export async function trackVideo(tracker, video, options) {
       const last = Math.max(0, (Number.isFinite(video.duration) ? video.duration : end) - 0.001);
       await seek(video, Math.min(time + 0.001, last));
       if (isRepeat(video) && processed) {
-        frames[i] = { time: i / fps, duplicate: true, pose: null, hands: null, face: null };
+        frames[i] = { time: i / fps, duplicate: true, pose: null, hands: null, face: null, head: null };
       } else {
         const bitmap = await grab(video, size);
         // the tracker's clock only ever moves forward, also on the backward pass

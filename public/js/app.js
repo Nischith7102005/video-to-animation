@@ -647,6 +647,7 @@ async function reconfigureLive() {
     await ensureTracker(settings);
     live.window = [];
     live.blendNames = null;
+    live.pose.head.reset();
     await liveBegin();
     live.tracking = false; // announce again once frames are coming in
     setCameraStatus('Tracking with the updated settings.');
@@ -679,6 +680,9 @@ function applyLive() {
     smoothing: Number($('smoothing').value),
     autoLevel: $('auto-level').checked,
     headPitch: 10,
+    anatomy: $('anatomy').checked,
+    collision: $('anatomy').checked,
+    headStabilize: $('head-stabilize').checked,
   });
   // Say what the camera is seeing, so a black pane or a frozen character is not
   // mistaken for the app being broken.
@@ -751,6 +755,9 @@ function retargetOptions() {
     rootMotion: $('root-motion').checked,
     groundFeet: $('ground-feet').checked,
     footLock: $('foot-lock').checked,
+    anatomy: $('anatomy').checked,
+    collision: $('anatomy').checked,
+    headStabilize: $('head-stabilize').checked,
   };
 }
 
@@ -985,7 +992,7 @@ function wire() {
     $('yaw-value').textContent = `${$('yaw').value}°`;
     scheduleUpdate(false);
   });
-  for (const id of ['mirror', 'root-motion', 'ground-feet', 'foot-lock']) {
+  for (const id of ['mirror', 'root-motion', 'ground-feet', 'foot-lock', 'anatomy', 'head-stabilize']) {
     $(id).addEventListener('change', () => scheduleUpdate(false));
   }
 

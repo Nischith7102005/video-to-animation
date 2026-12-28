@@ -65,7 +65,7 @@
         <button id="open-tab" class="link" hidden>Open the app in its own tab (needed for the camera)</button>
         <div class="row">
           <label><input type="checkbox" id="live-hands"> Fingers</label>
-          <label><input type="checkbox" id="live-face"> Face</label>
+          <label><input type="checkbox" id="live-face"> Face expressions</label>
         </div>
         <p id="live-status" class="info"></p>
       </section>
@@ -75,7 +75,7 @@
         <label class="field">Quality <select id="quality"></select></label>
         <div class="row">
           <label><input type="checkbox" id="use-hands"> Fingers</label>
-          <label><input type="checkbox" id="use-face"> Face</label>
+          <label><input type="checkbox" id="use-face"> Face expressions</label>
         </div>
         <button id="animate" class="primary" disabled>Animate</button>
         <div id="progress" class="row" hidden>
@@ -94,6 +94,8 @@
         <label><input type="checkbox" id="ground-feet" checked> Keep feet on the ground</label>
         <label><input type="checkbox" id="foot-lock" checked> Stop feet from sliding</label>
         <label><input type="checkbox" id="auto-level" checked> Correct camera tilt</label>
+        <label><input type="checkbox" id="head-stabilize" checked> Stabilize head turning</label>
+        <label><input type="checkbox" id="anatomy" checked> Anatomical limits &amp; prevent body clipping</label>
       </section>
 
       <section class="card" id="download-card">

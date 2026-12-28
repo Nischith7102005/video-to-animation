@@ -11,6 +11,13 @@
 import * as THREE from '../../vendor/three/core/three.module.js';
 import { MIRROR_PAIRS, POSE, POSE_COUNT, HAND_COUNT } from '../tracking/landmarks.js';
 import { FINGERS, SIDES } from './bones.js';
+import {
+  MAX_ELBOW_FLEXION, MAX_KNEE_FLEXION, limitFlexion, solveTwoBone,
+  stabilizeHeadTrack,
+} from './anatomy.js';
+import { avoidBodyCollisions } from './collision.js';
+
+export { solveTwoBone } from './anatomy.js';
 
 const V = THREE.Vector3;
 const Q = THREE.Quaternion;
@@ -255,13 +262,14 @@ function actorFrame(rig, motion, t, opts) {
     hands[s] = { H, weight };
   }
   let headRotation = null;
-  const face = motion.face;
-  if (face?.rotation && face.weight[t] > 0.01) {
-    const q = new Q().fromArray(face.rotation, t * 4);
+  const head = motion.head ?? motion.face;
+  if (head?.rotation && head.weight[t] > 0.01) {
+    const q = new Q().fromArray(head.rotation, t * 4);
+    if (q.lengthSq() < 1e-8) q.identity(); else q.normalize();
     if (opts.mirror) q.set(q.x, -q.y, -q.z, q.w);
     if (opts.yaw) q.premultiply(new Q().setFromAxisAngle(new V(0, 1, 0), opts.yaw * DEG));
     const m = new Q().setFromRotationMatrix(new THREE.Matrix4().makeBasis(rig.side, rig.up, rig.forward));
-    headRotation = { q: m.clone().multiply(q).multiply(m.clone().invert()), weight: face.weight[t] };
+    headRotation = { q: m.clone().multiply(q).multiply(m.clone().invert()), weight: head.weight[t] };
   }
   return { P, vis, hands, headRotation };
 }
@@ -318,7 +326,8 @@ export function solveFrame(rig, motion, t, opts = {}) {
     // Upper arm. Out-of-view arms hang relaxed instead of snapping to T-pose.
     const relaxed = up.clone().negate().addScaledVector(side, 0.18 * sign).normalize().applyQuaternion(D.chest);
     const p = norm(relaxed.clone().lerp(norm(elbow.clone().sub(shoulder), relaxed), wE), relaxed);
-    const fore = norm(p.clone().lerp(norm(wrist.clone().sub(elbow), p), wW), p);
+    let fore = norm(p.clone().lerp(norm(wrist.clone().sub(elbow), p), wW), p);
+    if (opts.anatomy !== false) fore = limitFlexion(p, fore, MAX_ELBOW_FLEXION);
     const bend = perp(fore, p);
     const sinBend = bend.length();
     const ua = `${s}UpperArm`;
@@ -400,7 +409,8 @@ export function solveFrame(rig, motion, t, opts = {}) {
     const hipsYaw = twist(D.hips, up);
     const standing = up.clone().negate();
     const thigh = norm(standing.clone().lerp(norm(knee.clone().sub(hipP), standing), wK), standing);
-    const shin = norm(thigh.clone().lerp(norm(ankle.clone().sub(knee), thigh), wA), thigh);
+    let shin = norm(thigh.clone().lerp(norm(ankle.clone().sub(knee), thigh), wA), thigh);
+    if (opts.anatomy !== false) shin = limitFlexion(thigh, shin, MAX_KNEE_FLEXION);
     const footDir = toe.clone().sub(heel);
     const ul = `${s}UpperLeg`;
     let kneeRef = rest[ul].secondary.clone().applyQuaternion(hipsYaw)
@@ -546,24 +556,6 @@ export function contactWeights(contact, ramp) {
   return w;
 }
 
-/**
- * Two-bone IK: rotations (world deltas) that move the ankle onto `target`
- * while keeping the knee's bend plane.
- */
-export function solveTwoBone(hip, knee, ankle, target, fallbackAxis) {
-  const a = hip.distanceTo(knee);
-  const b = knee.distanceTo(ankle);
-  const d = Math.max(Math.abs(a - b) + 1e-5, Math.min((a + b) * 0.9995, hip.distanceTo(target)));
-  const cosine = (c) => Math.acos(Math.max(-1, Math.min(1, (a * a + b * b - c * c) / (2 * a * b))));
-  const axis = new V().crossVectors(knee.clone().sub(hip), ankle.clone().sub(knee));
-  if (axis.lengthSq() < 1e-12) axis.copy(fallbackAxis);
-  axis.normalize();
-  const bendKnee = new Q().setFromAxisAngle(axis, cosine(hip.distanceTo(ankle)) - cosine(d));
-  const moved = ankle.clone().sub(knee).applyQuaternion(bendKnee).add(knee);
-  const aim = swing(moved.sub(hip), target.clone().sub(hip));
-  return { upper: aim, lower: aim.clone().multiply(bendKnee) };
-}
-
 export const DEFAULT_OPTIONS = {
   mirror: false,
   yaw: 0,
@@ -572,6 +564,10 @@ export const DEFAULT_OPTIONS = {
   footLock: true,
   fingers: true,
   headPitch: 10,
+  anatomy: true,
+  collision: true,
+  collisionIterations: 8,
+  headStabilize: true,
 };
 
 /**
@@ -613,6 +609,21 @@ export function retarget(rig, motion, options = {}) {
       lowest = Math.min(lowest, p.dot(up));
     }
     rel.push({ lowest, feet: rig.legs.map(legPoint) });
+  }
+
+  // Head landmarks are much noisier than the torso, especially in profile.
+  // Filter the relative head rotation, not the whole body, so turns remain
+  // responsive while single-frame neck flips disappear.
+  if (opts.headStabilize) {
+    const confidence = new Float32Array(T);
+    const facial = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    for (let t = 0; t < T; t++) {
+      let sum = 0;
+      for (const i of facial) sum += motion.vis[t * POSE_COUNT + i] ?? 0;
+      confidence[t] = Math.min(1, (sum / facial.length) * 1.5);
+    }
+    if (motion.headConfidence) confidence.set(motion.headConfidence);
+    stabilizeHeadTrack(deltas, { fps, confidence });
   }
 
   // pass 2: root trajectory
@@ -694,6 +705,18 @@ export function retarget(rig, motion, options = {}) {
         deltas[t][`${s}LowerLeg`] = fix.lower.clone().multiply(deltas[t][`${s}LowerLeg`]);
       }
     });
+  }
+
+  // Keep noisy hand/foot landmarks from pulling limbs through the body. This
+  // runs after root/foot placement so the correction uses the actual model
+  // proportions, including wider torsos and different limb lengths.
+  if (opts.collision) {
+    for (let t = 0; t < T; t++) {
+      avoidBodyCollisions(rig, solver, deltas[t], new Map([[hipsNode, hipsPos[t]]]), {
+        iterations: opts.collisionIterations,
+        legs: !motion.upperBodyOnly && !rig.headOnly,
+      });
+    }
   }
 
   // final pass: collect local rotations, translations and world deltas

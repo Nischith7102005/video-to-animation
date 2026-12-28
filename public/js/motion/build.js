@@ -236,6 +236,45 @@ function faceQuaternion(data) {
   return new THREE.Quaternion().setFromRotationMatrix(m.makeBasis(x, y, z));
 }
 
+/** Head orientation from the face landmarker, independent of expressions. */
+function buildHead(frames, fps) {
+  const T = frames.length;
+  const source = frames.map((f) => f.head?.matrix ? f.head : f.face?.matrix ? f.face : null);
+  const valid = source.map((f) => !!f);
+  frames.forEach((f, t) => {
+    if (f.duplicate && t > 0 && valid[t - 1]) valid[t] = true;
+  });
+  if (!valid.some(Boolean)) return null;
+  const rotation = new Float32Array(T * 4);
+  let last = null;
+  const previous = new THREE.Quaternion();
+  frames.forEach((f, t) => {
+    if (!valid[t]) return;
+    last = source[t] ?? last;
+    if (!last) return;
+    const q = faceQuaternion(last.matrix);
+    if (q.dot(previous) < 0) q.set(-q.x, -q.y, -q.z, -q.w);
+    previous.copy(q);
+    q.toArray(rotation, t * 4);
+  });
+  const smoothed = gaussian(interpolate(rotation, 4, valid), 4, fps * 0.055);
+  const continuous = new THREE.Quaternion();
+  for (let t = 0; t < T; t++) {
+    continuous.fromArray(smoothed, t * 4);
+    if (continuous.lengthSq() < 1e-8) continuous.identity();
+    else continuous.normalize();
+    if (t > 0) {
+      const prior = new THREE.Quaternion().fromArray(smoothed, (t - 1) * 4);
+      if (continuous.dot(prior) < 0) continuous.set(-continuous.x, -continuous.y, -continuous.z, -continuous.w);
+    }
+    continuous.toArray(smoothed, t * 4);
+  }
+  return {
+    rotation: smoothed,
+    weight: gaussian(presence(valid, Math.round(fps * 0.35), Math.round(fps * 0.2)), 1, fps * 0.06),
+  };
+}
+
 function buildFace(frames, names, fps) {
   const T = frames.length;
   const valid = frames.map((f) => !!f.face);
@@ -343,10 +382,21 @@ export function buildMotion(raw, { smoothing = 0.35, autoLevel = true } = {}) {
   const upperBodyOnly = kneeHidden.filter(Boolean).length > kneeHidden.length * 0.6;
 
   const { hands, handWeight } = buildHands(frames, fps);
+  const head = buildHead(frames, fps);
   const face = buildFace(frames, raw.blendNames, fps);
-  if (face && level) {
+  if (level) {
     const q = new THREE.Quaternion();
-    for (let t = 0; t < T; t++) q.fromArray(face.rotation, t * 4).premultiply(level).toArray(face.rotation, t * 4);
+    for (const track of [head, face]) {
+      if (!track) continue;
+      for (let t = 0; t < T; t++) q.fromArray(track.rotation, t * 4).premultiply(level).toArray(track.rotation, t * 4);
+    }
+  }
+  const headConfidence = new Float32Array(T);
+  const facial = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  for (let t = 0; t < T; t++) {
+    let sum = 0;
+    for (const i of facial) sum += visFilled[t * POSE_COUNT + i] ?? 0;
+    headConfidence[t] = Math.max(Math.min(1, (sum / facial.length) * 1.5), head?.weight[t] ?? 0);
   }
 
   return {
@@ -361,6 +411,8 @@ export function buildMotion(raw, { smoothing = 0.35, autoLevel = true } = {}) {
     upperBodyOnly,
     hands,
     handWeight,
+    head,
+    headConfidence,
     face,
     stats: {
       frames: T,
